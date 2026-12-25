@@ -1,0 +1,252 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.2'
+      - name: Write project
+        run: |
+          mkdir -p app/src/main/java/my/fps
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.2.2' }
+          android {
+              namespace 'my.fps'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'my.fps'
+                  minSdk 26
+                  targetSdk 33
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <application android:label="My FPS">
+                  <activity android:name=".Main" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".Overlay"/>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/my/fps/Main.java <<'EOF'
+          package my.fps;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          import rikka.shizuku.Shizuku;
+
+          public class Main extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setPadding(48, 96, 48, 48);
+                  Button start = new Button(this);
+                  start.setText("Start FPS");
+                  start.setOnClickListener(v -> start());
+                  Button stop = new Button(this);
+                  stop.setText("Stop FPS");
+                  stop.setOnClickListener(v -> stopService(new Intent(this, Overlay.class)));
+                  l.addView(start);
+                  l.addView(stop);
+                  setContentView(l);
+              }
+
+              void start() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                  } else if (!Shizuku.pingBinder()) {
+                      toast("Start Shizuku first");
+                  } else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      Shizuku.requestPermission(1);
+                  } else {
+                      startForegroundService(new Intent(this, Overlay.class));
+                      toast("Now open your game");
+                  }
+              }
+
+              void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+          }
+          EOF
+
+          cat > app/src/main/java/my/fps/Overlay.java <<'EOF'
+          package my.fps;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.TextView;
+          import java.io.*;
+          import java.lang.reflect.Method;
+          import rikka.shizuku.Shizuku;
+
+          public class Overlay extends Service {
+              TextView view;
+              volatile String ping = "--";
+              volatile boolean running;
+
+              static final String SCRIPT =
+                  "p=$(dumpsys window | grep mCurrentFocus | tail -n 1 | sed 's/.* \\([^ /]*\\)\\/.*/\\1/');"
+                + "[ -n \"$p\" ] || exit;"
+                + "dumpsys SurfaceFlinger --list | grep -F \"$p\" | while read -r l; do "
+                + "echo LAYER; dumpsys SurfaceFlinger --latency \"$l\"; done";
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public void onCreate() {
+                  NotificationManager n = getSystemService(NotificationManager.class);
+                  n.createNotificationChannel(new NotificationChannel("fps", "FPS",
+                          NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "fps")
+                          .setContentTitle("FPS counter running")
+                          .setSmallIcon(android.R.drawable.ic_menu_info_details).build());
+
+                  view = new TextView(this);
+                  view.setTextColor(Color.GREEN);
+                  view.setBackgroundColor(0x99000000);
+                  view.setTextSize(14);
+                  view.setPadding(16, 4, 16, 4);
+                  view.setText("FPS --");
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-2, -2,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                          PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.TOP | Gravity.START;
+                  lp.x = 40;
+                  lp.y = 40;
+                  getSystemService(WindowManager.class).addView(view, lp);
+
+                  running = true;
+                  Handler main = new Handler(Looper.getMainLooper());
+                  new Thread(() -> {
+                      while (running) {
+                          String text;
+                          try {
+                              int f = measure();
+                              text = f > 0 ? "FPS " + f : "FPS --";
+                          } catch (Exception e) {
+                              text = "Check Shizuku";
+                          }
+                          final String t = text;
+                          final String all = t + stats();
+                          main.post(() -> view.setText(all));
+                          SystemClock.sleep(500);
+                      }
+                  }).start();
+                  new Thread(() -> {
+                      while (running) {
+                          try {
+                              BufferedReader r = shell("ping -c 1 -W 1 8.8.8.8");
+                              String line, result = "--";
+                              while ((line = r.readLine()) != null) {
+                                  int i = line.indexOf("time=");
+                                  if (i >= 0) result = line.substring(i + 5).replace(" ms", "ms");
+                              }
+                              ping = result;
+                              r.close();
+                          } catch (Exception e) {
+                              ping = "--";
+                          }
+                          SystemClock.sleep(2000);
+                      }
+                  }).start();
+              }
+
+              BufferedReader shell(String command) throws Exception {
+                  Method m = Shizuku.class.getDeclaredMethod("newProcess",
+                          String[].class, String[].class, String.class);
+                  m.setAccessible(true);
+                  java.lang.Process p = (java.lang.Process) m.invoke(null,
+                          new String[]{"sh", "-c", command}, null, null);
+                  return new BufferedReader(new InputStreamReader(p.getInputStream()));
+              }
+
+              String stats() {
+                  Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  float temp = b.getIntExtra("temperature", 0) / 10f;
+                  int battery = b.getIntExtra("level", 0) * 100 / b.getIntExtra("scale", 100);
+                  ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                  getSystemService(ActivityManager.class).getMemoryInfo(mi);
+                  long ram = 100 - mi.availMem * 100 / mi.totalMem;
+                  return (temp >= 42 ? "  HOT!" : "") + "  " + temp + "\u00B0C"
+                          + "\nBAT " + battery + "%  RAM " + ram + "%  PING " + ping;
+              }
+
+              int measure() throws Exception {
+                  BufferedReader r = shell(SCRIPT);
+                  long now = System.nanoTime();
+                  int best = 0, count = 0;
+                  String line;
+                  while ((line = r.readLine()) != null) {
+                      if (line.equals("LAYER")) { count = 0; continue; }
+                      String[] c = line.trim().split("\\s+");
+                      if (c.length != 3) continue;
+                      long t = Long.parseLong(c[1]);
+                      if (t <= now && t > now - 1000000000L) {
+                          count++;
+                          best = Math.max(best, count);
+                      }
+                  }
+                  r.close();
+                  return best;
+              }
+
+              @Override public void onDestroy() {
+                  running = false;
+                  getSystemService(WindowManager.class).removeView(view);
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyFPS
+          path: app/build/outputs/apk/debug/app-debug.apk
